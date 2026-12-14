@@ -892,6 +892,29 @@ func dismissOpenMenus() {
     up.post(tap: .cghidEventTap)
 }
 
+// A native menu press that Figma swallowed leaves the Plugins menu open: a
+// real activation closes the menu, a dropped one does not. Escape posted as a
+// HID event does not reach a menu opened through AXPress when the press came
+// from a background process, so close it through the menu's own AXCancel as
+// well.
+func pluginsMenuIsOpen(_ appElement: AXUIElement) -> Bool {
+    guard let plugins = menuBarItem(appElement, named: "Plugins"),
+          let value = axValue(plugins, kAXSelectedAttribute as CFString) else { return false }
+    return (value as? Bool) ?? false
+}
+
+func cancelOpenMenus(_ appElement: AXUIElement) {
+    if let bar = menuBar(appElement) {
+        for item in axChildren(bar) {
+            guard let value = axValue(item, kAXSelectedAttribute as CFString), (value as? Bool) == true else { continue }
+            for menu in axChildren(item) {
+                _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+            }
+        }
+    }
+    dismissOpenMenus()
+}
+
 // ---------------------------------------------------------------------------
 // Figma with no renderers.
 //
@@ -1178,6 +1201,21 @@ func activatePlugin(
         guard press(plugin) else {
             dismissOpenMenus()
             return .failed(step: "plugin_menu_item_press", detail: "Could not run \(pluginTitle)", menuBar: nil)
+        }
+        // The press can report success and do nothing. macmini_m1, 2026-12-14
+        // (Figma restarted 17:10 under host load ~190, 16 windows): in eight
+        // of eleven project windows `Cursor MCP Plugin` was listed and enabled
+        // under Plugins > Development, AXPress returned .success, and no
+        // plugin dialog ever opened — the Plugins menu simply stayed open and
+        // every run ended `connect_timeout`, three runs in a row, also after
+        // load had dropped to 8. The same windows ran the plugin at once from
+        // the editor's Actions panel. A menu still open after the press is the
+        // tell, so close it and go through the panel instead of waiting out a
+        // connection that cannot come.
+        if waitUntil(timeout: 3, { !pluginsMenuIsOpen(appElement) }) == false {
+            cancelOpenMenus(appElement)
+            _ = waitUntil(timeout: 2, { !pluginsMenuIsOpen(appElement) })
+            _ = runPluginFromActionsPanel(window: window, pluginTitle: pluginTitle)
         }
     } else {
         dismissOpenMenus()
