@@ -981,6 +981,39 @@ func deadRendererDecision(
 }
 // <<< dead-renderer-policy
 
+// ---------------------------------------------------------------------------
+// A connect_timeout is a verdict about one moment, not about the run.
+//
+// Each project gets --timeout seconds to show up on the relay, and nothing
+// looked again before the report. macmini_m1, 2026-12-23 (host load ~60): six
+// of twelve were reported connect_timeout and the action failed, while four of
+// those six had connected 42-45s BEFORE that report was written, all within
+// 3s of each other. The other two connected 22-25s
+// after it, during the next launcher run. The same false failure is on record
+// for 11-27, 12-13 and 12-18. So before reporting: ask the relay again, give
+// stragglers a short grace, and run the plugin once more where it is still
+// missing.
+//
+// The broker kills the action at 900s and a killed run leaves no report, which
+// is worse than an honest failure, so both steps stop well short of that.
+// ---------------------------------------------------------------------------
+// >>> late-connect-policy (pure; scripts/launcher-late-connect-policy.test.mjs compiles this block)
+let lateConnectGraceSeconds: TimeInterval = 20
+let lateConnectDeadline: TimeInterval = 750   // seconds into the run
+
+func isLateConnectCandidate(status: String, step: String?) -> Bool {
+    status == "plugin_failed" && step == "connect_timeout"
+}
+
+func lateConnectGrace(elapsed: TimeInterval) -> TimeInterval {
+    max(0, min(lateConnectGraceSeconds, lateConnectDeadline - elapsed))
+}
+
+func mayRetryPlugin(elapsed: TimeInterval) -> Bool {
+    elapsed < lateConnectDeadline
+}
+// <<< late-connect-policy
+
 func runningRendererCount(_ app: NSRunningApplication) -> Int? {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -1652,6 +1685,8 @@ func emitReport(_ report: Report) {
     try? data.write(to: reportPath)
 }
 
+let runStarted = Date()
+
 do {
     let options = try parseOptions()
     let config = try loadConfig(path: options.configPath, selectedIDs: options.selectedIDs, allProjects: options.allProjects)
@@ -2165,6 +2200,32 @@ do {
     }
     var menuBarSeen: [String]?
     if !options.openOnly {
+        func record(_ outcome: ActivationOutcome, index: Int, project: Project, window: AXUIElement?) {
+            switch outcome {
+            case .connected(let version, let channelName):
+                results[index].pluginVersion = version
+                results[index].channel = channelName ?? window.flatMap { channel(in: $0) }
+                // The panel says connected and the relay agrees, but both are
+                // reading an announce. Ask the plugin itself before calling it
+                // a success — a run that ends "connected" on the wrong file is
+                // the one failure nobody notices until data lands in it.
+                if let live = documentMismatch(baseURL: options.relayURL, project: project) {
+                    results[index].status = "plugin_failed"
+                    results[index].step = "wrong_document"
+                    results[index].detail = "Plugin connected but answers from \(live) — this file shares a window with it"
+                } else {
+                    results[index].status = "connected"
+                    results[index].step = nil
+                    results[index].detail = "Talk To Figma MCP is connected"
+                }
+            case .failed(let step, let detail, let menuBar):
+                results[index].status = "plugin_failed"
+                results[index].detail = detail
+                results[index].step = step
+                if let menuBar, menuBarSeen == nil { menuBarSeen = menuBar }
+            }
+        }
+
         for (index, project) in config.projects.enumerated() where results[index].status == "separated" {
             guard let window = projectWindow(root, project: project) else {
                 results[index].status = "window_missing"
@@ -2213,30 +2274,45 @@ do {
                 relayReachable: snapshot != nil,
                 timeout: options.timeout
             )
-            switch outcome {
-            case .connected(let version, let channelName):
-                results[index].pluginVersion = version
-                results[index].channel = channelName ?? channel(in: window)
-                // The panel says connected and the relay agrees, but both are
-                // reading an announce. Ask the plugin itself before calling it
-                // a success — a run that ends "connected" on the wrong file is
-                // the one failure nobody notices until data lands in it.
-                if let live = documentMismatch(baseURL: options.relayURL, project: project) {
-                    results[index].status = "plugin_failed"
-                    results[index].step = "wrong_document"
-                    results[index].detail = "Plugin connected but answers from \(live) — this file shares a window with it"
-                } else {
-                    results[index].status = "connected"
-                    results[index].detail = "Talk To Figma MCP is connected"
-                }
-            case .failed(let step, let detail, let menuBar):
-                results[index].status = "plugin_failed"
-                results[index].detail = detail
-                results[index].step = step
-                if let menuBar, menuBarSeen == nil { menuBarSeen = menuBar }
-            }
+            record(outcome, index: index, project: project, window: window)
             // Channels change on every plugin re-run, so re-read ground truth.
             snapshot = fetchRelaySnapshot(baseURL: options.relayURL) ?? snapshot
+        }
+
+        // See late-connect-policy. Relay only: without an answer the earlier
+        // verdict stands.
+        func lateProjects() -> [Int] {
+            results.indices.filter { isLateConnectCandidate(status: results[$0].status, step: results[$0].step) }
+        }
+        func acceptLateConnections() {
+            guard let fresh = fetchRelaySnapshot(baseURL: options.relayURL, timeout: 8) else { return }
+            snapshot = fresh
+            for index in lateProjects() {
+                let project = config.projects[index]
+                guard case .current(let version, let channelName) = pluginState(fresh, project: project, window: nil) else { continue }
+                record(.connected(version: version, channel: channelName), index: index, project: project, window: nil)
+            }
+        }
+        if !lateProjects().isEmpty {
+            acceptLateConnections()
+            _ = waitUntil(timeout: lateConnectGrace(elapsed: Date().timeIntervalSince(runStarted)), interval: 1) {
+                if !lateProjects().isEmpty { acceptLateConnections() }
+                return lateProjects().isEmpty
+            }
+            for index in lateProjects() where mayRetryPlugin(elapsed: Date().timeIntervalSince(runStarted)) {
+                // It may have connected while an earlier one was being retried.
+                acceptLateConnections()
+                let project = config.projects[index]
+                guard isLateConnectCandidate(status: results[index].status, step: results[index].step),
+                      let window = projectWindow(root, project: project) else { continue }
+                record(activatePlugin(
+                    app, appElement: root, window: window, project: project,
+                    pluginTitle: config.pluginMenuTitle, relayURL: options.relayURL,
+                    relayReachable: snapshot != nil, timeout: options.timeout
+                ), index: index, project: project, window: window)
+            }
+            // The retries took time too; whoever came in meanwhile counts.
+            if !lateProjects().isEmpty { acceptLateConnections() }
         }
     }
     let expected = options.openOnly ? "opened" : "connected"
