@@ -13,6 +13,13 @@ struct Config: Codable {
     let pluginMenuTitle: String
     let defaultProjectIDs: [String]
     let projects: [Project]
+    // Every project in the file, not only the ones this run targets: whether a
+    // window is shared has to be judged against all of them. Judged against the
+    // targets alone, `--project c-foundation` accepted C_Foundation as a tab
+    // inside the Icons window (macmini_m1, 2026-12-22); Icons, now a background
+    // tab, was link-down minutes later.
+    var configured: [Project]? = nil
+    var windowOwners: [Project] { configured ?? projects }
 }
 
 struct ProjectResult: Codable {
@@ -166,7 +173,7 @@ func loadConfig(path: String, selectedIDs: Set<String>, allProjects: Bool) throw
     guard Set(projects.map(\.id)) == targetIDs else {
         throw LauncherError.config("One or more requested project ids are missing from config")
     }
-    return Config(pluginMenuTitle: decoded.pluginMenuTitle, defaultProjectIDs: decoded.defaultProjectIDs, projects: projects)
+    return Config(pluginMenuTitle: decoded.pluginMenuTitle, defaultProjectIDs: decoded.defaultProjectIDs, projects: projects, configured: decoded.projects)
 }
 
 func axValue(_ element: AXUIElement, _ attribute: CFString) -> CFTypeRef? {
@@ -1282,6 +1289,10 @@ enum LinkRepairOutcome {
 }
 
 let closeTabTitles = ["Close Tab", "Close tab", "탭 닫기"]
+// The tab's context menu calls it plain "Close" (macmini_m1, 2026-12-22), so the
+// open menu was reported as "did not open" and left on screen. Only for that
+// menu: in the File menu a bare "Close" need not mean the tab.
+let contextCloseTabTitles = closeTabTitles + ["Close", "닫기"]
 
 func saveAndReloadButton(_ window: AXUIElement) -> AXUIElement? {
     descendants(window).first {
@@ -1372,10 +1383,9 @@ func closeProjectTab(_ app: NSRunningApplication, appElement: AXUIElement, proje
     // fallback and only runs once this window is proven to be the one it hits.
     var pressed = false
     if let (tabWindow, tab) = projectTab(appElement, project: project), CFEqual(tabWindow, window) {
-        raiseOnly(app, appElement: appElement, window: window)
-        if rightClick(tab) {
-            _ = waitUntil(timeout: 2) { closeTabTitles.contains { contextMenuItem(appElement, named: $0) != nil } }
-            if let item = closeTabTitles.lazy.compactMap({ contextMenuItem(appElement, named: $0) }).first, press(item) {
+        if openTabContextMenu(app, appElement: appElement, window: window, tab: tab,
+                              isOpen: { contextCloseTabTitles.contains { contextMenuItem(appElement, named: $0) != nil } }) {
+            if let item = contextCloseTabTitles.lazy.compactMap({ contextMenuItem(appElement, named: $0) }).first, press(item) {
                 pressed = true
             } else {
                 dismissOpenMenus()
@@ -1910,7 +1920,7 @@ do {
     // be walked.
     func ownWindowByTitle(_ project: Project) -> Bool {
         guard let window = projectWindow(root, project: project) else { return false }
-        return !config.projects.contains { other in
+        return !config.windowOwners.contains { other in
             other.id != project.id
                 && projectWindow(root, project: other).map { CFEqual($0, window) } == true
         }
@@ -1923,7 +1933,7 @@ do {
     // open in its own window and no plugin in it (relay 9 → 8).
     func separated(_ project: Project) -> Bool {
         if accessibilityReady, projectTab(root, project: project) != nil {
-            return splitIntoNewWindow(app, appElement: root, project: project, configuredProjects: config.projects, timeout: options.timeout)
+            return splitIntoNewWindow(app, appElement: root, project: project, configuredProjects: config.windowOwners, timeout: options.timeout)
         }
         return ownWindowByTitle(project)
     }
@@ -2121,9 +2131,10 @@ do {
         // A file this run just opened can answer neither for a moment: its
         // window is matched while opening, then the tab strip and the title are
         // rebuilt as the document loads. macmini_m1, 2026-12-22: C_Foundation,
-        // newly configured, was reported separation_failed 4s into the run and
-        // resolved to its own window untouched half a minute later. So give it
-        // time to show either before calling it a failure.
+        // newly configured, opened as a tab in the Icons window and was
+        // reported separation_failed 4s into the run; looked at later, its tab
+        // was there to be split out. So give it time to show either before
+        // calling it a failure.
         if accessibilityReady {
             _ = waitUntil(timeout: min(options.timeout, 15), interval: 0.5) {
                 projectTab(root, project: project) != nil || ownWindowByTitle(project)
@@ -2144,7 +2155,7 @@ do {
             }
             continue
         }
-        if splitIntoNewWindow(app, appElement: root, project: project, configuredProjects: config.projects, timeout: options.timeout) {
+        if splitIntoNewWindow(app, appElement: root, project: project, configuredProjects: config.windowOwners, timeout: options.timeout) {
             results[index].status = options.openOnly ? "opened" : "separated"
             results[index].detail = "Project is in a distinct Figma window"
         } else {
