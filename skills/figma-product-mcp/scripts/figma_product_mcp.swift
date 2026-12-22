@@ -2117,6 +2117,18 @@ do {
         // project resolves to is this file's own window as far as a run needs:
         // the plugin runs in the active tab, and the relay's document check
         // afterwards catches a wrong file.
+        //
+        // A file this run just opened can answer neither for a moment: its
+        // window is matched while opening, then the tab strip and the title are
+        // rebuilt as the document loads. macmini_m1, 2026-12-22: C_Foundation,
+        // newly configured, was reported separation_failed 4s into the run and
+        // resolved to its own window untouched half a minute later. So give it
+        // time to show either before calling it a failure.
+        if accessibilityReady {
+            _ = waitUntil(timeout: min(options.timeout, 15), interval: 0.5) {
+                projectTab(root, project: project) != nil || ownWindowByTitle(project)
+            }
+        }
         if !accessibilityReady || projectTab(root, project: project) == nil {
             if ownWindowByTitle(project) {
                 results[index].status = options.openOnly ? "opened" : "separated"
