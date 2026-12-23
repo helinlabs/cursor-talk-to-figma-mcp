@@ -62,24 +62,6 @@ var UI_COMPACT_SIZE = { width: 240, height: 120 };
 var UI_EXPANDED_SIZE = { width: 350, height: 600 };
 figma.showUI(__html__, UI_COMPACT_SIZE);
 
-// Initialize anonymous analytics client_id (persisted via clientStorage)
-(async () => {
-  try {
-    let clientId = await figma.clientStorage.getAsync("analyticsClientId");
-    if (!clientId) {
-      clientId =
-        Date.now().toString(36) +
-        "-" +
-        Math.random().toString(36).slice(2, 10) +
-        Math.random().toString(36).slice(2, 10);
-      await figma.clientStorage.setAsync("analyticsClientId", clientId);
-    }
-    figma.ui.postMessage({ type: "analytics-client-id", clientId });
-  } catch (e) {
-    console.error("analytics init failed:", e);
-  }
-})();
-
 // Plugin commands from UI
 // What actually went wrong, whatever shape it was thrown in.
 //
