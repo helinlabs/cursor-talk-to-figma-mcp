@@ -17,6 +17,9 @@ jobs:
         with:
           node-version: '22'
       - run: npm run test:console
+      # The repo is public: a secret in a tracked file is exposed as soon as it is
+      # pushed, so fail the pull request before it reaches main.
+      - run: ./scripts/check-secrets.sh
 
   # The MCP server's contract checks (tools/list shape, session handling, export
   # path guards) only run against a real build, so this job needs bun for tsup.
