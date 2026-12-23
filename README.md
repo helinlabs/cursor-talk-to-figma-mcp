@@ -98,6 +98,12 @@ The relay itself does not authenticate clients. Do not expose it directly to
 the public internet; put it behind an authenticated `wss://` reverse proxy or a
 private VPN/network.
 
+It does refuse browser pages from unrelated websites. The Figma plugin, the
+console, localhost pages, non-browser clients, and requests arriving through a
+reverse proxy are accepted without configuration. If a page you trust gets
+`403 Origin not allowed`, start the relay with
+`RELAY_ALLOWED_ORIGINS=https://your.host` (comma-separated).
+
 ### 4. Point your AI client at the local MCP server
 
 This fork runs the MCP server **straight from source** (no build step). Configure
