@@ -41,6 +41,7 @@ import {
 } from "./shared/errors-store";
 
 import { PROTOCOL_VERSION } from "./shared/version";
+import { isAllowedOrigin, parseAllowedOrigins } from "./shared/origin-policy";
 import { PreviewStreamManager, warmAgentBinary } from "./webrtc/preview-stream";
 const BINARY_MAGIC = new Uint8Array([0x54, 0x54, 0x46, 0x42]); // "TTFB"
 
@@ -1383,12 +1384,25 @@ function handleConnection(ws: ServerWebSocket<any>) {
   pushEvent({ kind: "connect", clientId: meta.id, address: meta.address, connectionScope: meta.connectionScope });
 }
 
+const allowedOrigins = parseAllowedOrigins(process.env.RELAY_ALLOWED_ORIGINS);
+const refusedOrigins = new Set<string>(); // logged once each, so a retrying page cannot flood relay.log
+
 const server = Bun.serve({
   port: Number(process.env.PORT) || 3055,
   hostname: process.env.HOST || "127.0.0.1",
   // uncomment this to allow connections in windows wsl
   // hostname: "0.0.0.0",
   async fetch(req: Request, server: Server) {
+    // Before the preflight and the upgrade, so neither answers an unknown page.
+    if (!isAllowedOrigin(req.headers, allowedOrigins)) {
+      const origin = String(req.headers.get("origin")).slice(0, 200);
+      if (refusedOrigins.size < 100 && !refusedOrigins.has(origin)) {
+        refusedOrigins.add(origin);
+        console.warn(`Refused browser origin ${origin} (add it to RELAY_ALLOWED_ORIGINS to allow it)`);
+      }
+      return new Response("Origin not allowed", { status: 403 });
+    }
+
     const JSON_HEADERS = {
       "Content-Type": "application/json; charset=utf-8",
       "Access-Control-Allow-Origin": "*",
