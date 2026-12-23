@@ -11,11 +11,10 @@
   "permissions": [],
   "networkAccess": {
     "allowedDomains": ["*"],
-    "reasoning": "Users may connect the plugin to a self-hosted Talk-to-Figma relay on a local network or a user-configured remote domain; the plugin also sends anonymous usage events to Google Analytics.",
+    "reasoning": "Users may connect the plugin to a self-hosted Talk-to-Figma relay on a local network or a user-configured remote domain. The plugin talks to that relay only.",
     "devAllowedDomains": [
       "http://localhost:3055",
-      "ws://localhost:3055",
-      "https://www.google-analytics.com"
+      "ws://localhost:3055"
     ]
   },
   "documentAccess": "dynamic-page"
