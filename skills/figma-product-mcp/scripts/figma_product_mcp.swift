@@ -1159,10 +1159,25 @@ func channel(in window: AXUIElement) -> String? {
     return nil
 }
 
+// Exact label match on one attribute at a time. axText joins title, description
+// and value, and Figma now sets both title and description on its toolbar
+// toggles, so the joined text reads "Actions Actions" and never equals
+// "Actions" (macmini_m1, 2026-12-26: the Actions panel fallback found no toggle
+// in any window and returned false without a word).
+func isLabelled(_ element: AXUIElement, _ label: String) -> Bool {
+    [kAXTitleAttribute, kAXDescriptionAttribute].contains {
+        axString(element, $0 as CFString)?.trimmingCharacters(in: .whitespaces) == label
+    }
+}
+
 // Run the plugin from the editor's Actions panel (the toolbar's "Actions"
 // toggle), for a window whose native Plugins menu never grew the item. The
 // panel's entry reads "plugins-menu-item icon <plugin> Development".
-func runPluginFromActionsPanel(window: AXUIElement, pluginTitle: String) -> Bool {
+//
+// `allowPointer: false` keeps to AXPress. The leftClick fallback is a real
+// mouse event at screen coordinates, so while another app's dialog is in front
+// it could land on that dialog's buttons instead of on Figma.
+func runPluginFromActionsPanel(window: AXUIElement, pluginTitle: String, allowPointer: Bool = true) -> Bool {
     func pluginEntry() -> AXUIElement? {
         descendants(window, maxDepth: 60).first(where: {
             role($0) == "AXButton" && axText($0).localizedCaseInsensitiveContains(pluginTitle)
@@ -1170,12 +1185,27 @@ func runPluginFromActionsPanel(window: AXUIElement, pluginTitle: String) -> Bool
     }
     if pluginEntry() == nil {
         guard let actions = descendants(window, maxDepth: 60).first(where: {
-            role($0) == "AXCheckBox" && axText($0).trimmingCharacters(in: .whitespaces) == "Actions"
+            role($0) == "AXCheckBox" && isLabelled($0, "Actions")
         }) else { return false }
-        guard press(actions) || leftClick(actions) else { return false }
+        guard press(actions) || (allowPointer && leftClick(actions)) else { return false }
     }
     guard waitUntil(timeout: 10, { pluginEntry() != nil }), let entry = pluginEntry() else { return false }
-    return press(entry) || leftClick(entry)
+    return press(entry) || (allowPointer && leftClick(entry))
+}
+
+// Whether macOS lets Figma become the active app. A system dialog can hold the
+// front: macmini_m1, 2026-12-26, three unanswered screen-recording consent
+// dialogs (UserNotificationCenter) stayed frontmost, and in that state Figma
+// ignored `Cursor MCP Plugin` in its native menu. AXPress returned .success and
+// the menu closed 0.3s later, so the "menu still open" check did not catch it,
+// and all twelve projects ended `connect_timeout`. The Actions panel lives in
+// the document's web area and ran the plugin within 2s in the same state.
+// Answering such a dialog is a person's decision; never press it from here.
+func figmaCanBecomeActive(_ app: NSRunningApplication) -> Bool {
+    app.activate(options: [.activateAllWindows])
+    return waitUntil(timeout: 2, {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    })
 }
 
 enum ActivationOutcome {
@@ -1198,6 +1228,13 @@ func activatePlugin(
     relayReachable: Bool,
     timeout: TimeInterval
 ) -> ActivationOutcome {
+    if !figmaCanBecomeActive(app) {
+        let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown"
+        FileHandle.standardError.write(Data("\(project.id): Figma cannot become active (front: \(front)); using the Actions panel\n".utf8))
+        if runPluginFromActionsPanel(window: window, pluginTitle: pluginTitle, allowPointer: false) {
+            return awaitPluginConnection(window: window, project: project, relayURL: relayURL, relayReachable: relayReachable, timeout: timeout)
+        }
+    }
     // Figma publishes a different menu bar per key window and the file-browser
     // one has no Plugins menu at all, so getting the design window key IS the
     // precondition; focusWindow escalates until the Plugins menu proves it.
@@ -1270,6 +1307,17 @@ func activatePlugin(
             return .failed(step: "plugin_menu_item_missing", detail: "\(pluginTitle) is not under Plugins > Development in this window (Plugins menu opened 3 times) and the editor's Actions panel did not offer it either", menuBar: nil)
         }
     }
+    return awaitPluginConnection(window: window, project: project, relayURL: relayURL, relayReachable: relayReachable, timeout: timeout)
+}
+
+// The plugin was started; wait for the relay to see it.
+func awaitPluginConnection(
+    window: AXUIElement,
+    project: Project,
+    relayURL: String,
+    relayReachable: Bool,
+    timeout: TimeInterval
+) -> ActivationOutcome {
     guard relayReachable else {
         // No relay to ask — fall back to the banner, which at least proves the
         // plugin started, and let the report say the version is unverified.
