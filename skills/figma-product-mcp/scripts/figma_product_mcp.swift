@@ -250,6 +250,35 @@ func runningFigma() -> NSRunningApplication? {
     }
 }
 
+// The environment Figma is started with. It keeps Figma from spawning a stuck
+// `codex plugin list` per window.
+//
+// Figma desktop (read in 126.13.7's app.asar) checks which MCP clients are
+// installed. For the Codex CLI, when ~/.codex/config.toml exists, it runs
+// `codex plugin list` through child_process.exec with no timeout, in an
+// environment it gets by running `$SHELL -l -i -c "env -0"` (default /bin/zsh)
+// on top of its own. On macmini_m1 `codex` hangs there, and each start of
+// Figma left 16-17 of them behind, 5.9-11.0 GB together on a 16 GB host: eight
+// of ten JetsamEvents between 2026-12-22 and 12-26 came 6-8 minutes after a
+// Figma start.
+//
+// An app started through NSWorkspace inherits the caller's environment and
+// these keys override it (measured with a stub app on the same host), so both
+// are needed:
+//   SHELL=/usr/bin/false  the login-shell lookup fails at once and Figma falls
+//                         back to its own environment, as its code provides.
+//   PATH                  the caller's PATH may itself hold ~/.local/bin (a
+//                         broker session's does). With the system directories
+//                         only, `codex` is "command not found" (exit 127) in
+//                         67 ms and Figma reads the Codex plugin as absent.
+// The cost: Figma's own "install the MCP server into a CLI client" feature
+// finds no client CLI in a Figma started here. The serving host does not use
+// it. A Figma started any other way (Dock, `open`) is not covered.
+let figmaLaunchEnvironment = [
+    "SHELL": "/usr/bin/false",
+    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+]
+
 func launchFigmaIfNeeded(timeout: TimeInterval) throws -> NSRunningApplication {
     if let app = runningFigma() { return app }
     guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.figma.Desktop") else {
@@ -257,6 +286,7 @@ func launchFigmaIfNeeded(timeout: TimeInterval) throws -> NSRunningApplication {
     }
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.activates = true
+    configuration.environment = figmaLaunchEnvironment
     NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
     guard waitUntil(timeout: timeout, { runningFigma() != nil }), let app = runningFigma() else {
         throw LauncherError.figma("Figma did not launch before timeout")

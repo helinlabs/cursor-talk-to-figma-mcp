@@ -60,6 +60,8 @@ Repair runs are serialised: the mutating path holds an exclusive `flock` on `~/.
 
 `--dry-run` touches no UI and doubles as a status report: it lists each configured project with its live plugin version, channel, and whether it is connected, stale, or missing.
 
+**Memory pressure a few minutes after Figma starts** (`JetsamEvent-*.ips` 6-8 minutes after the Figma process start time, 16-17 `codex` processes in Figma's coalition). Figma desktop checks for the Codex CLI by running `codex plugin list` with no timeout, in the environment of a login shell (`$SHELL -l -i -c "env -0"`). On macmini_m1 that command hangs, and every Figma start left 5.9-11.0 GB of them behind (2026-12-22 to 12-26, eight of ten Jetsam events). The launcher therefore starts Figma with `SHELL=/usr/bin/false` and `PATH=/usr/bin:/bin:/usr/sbin:/sbin`: the shell lookup fails, Figma keeps its own environment, and `codex` is not found (exit 127). Check with `ps eww -p <Figma pid> -o command | tr ' ' '\n' | grep -E '^(SHELL|PATH)='` and `pgrep -P <Figma pid> codex`. This only covers a Figma the launcher started; one opened from the Dock or with `open` still inherits the usual environment, so let the launcher start it. Do not kill `codex` by name: the ChatGPT app and slack-codex-bridge run their own.
+
 ## Link-down tabs
 
 A connected plugin only proves the tab runs. From 2026-10-30 20:07 KST all eight product tabs on macmini-1 kept a live, current plugin while every server lookup failed — 38 hours, because the launcher only asked the relay whether a plugin was connected. A normal run now also probes each connected project's link (the same nonexistent-id lookup as the health watch's deep check) and, for a tab that failed every probe in a row **and has no requests running or queued**:
