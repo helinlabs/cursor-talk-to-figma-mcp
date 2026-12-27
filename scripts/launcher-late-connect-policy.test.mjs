@@ -31,6 +31,8 @@ const recheckAt = pass.indexOf('acceptLateConnections()');
 assert.ok(recheckAt > 0 && recheckAt < pass.indexOf('activatePlugin('), 'the relay is asked before any plugin is run again');
 assert.equal(pass.split('activatePlugin(').length - 1, 1, 'one retry, no loop of retries');
 assert.match(pass, /where mayRetryPlugin\(/, 'the retry is bounded by the run deadline');
+const documentAt = pass.indexOf('hasDocumentForRetry(');
+assert.ok(documentAt > 0 && documentAt < pass.indexOf('activatePlugin('), 'a window without a document gets no plugin run');
 const accept = main.slice(main.indexOf('func acceptLateConnections()'), passAt);
 assert.match(accept, /guard let fresh = fetchRelaySnapshot/, 'no relay answer leaves the verdict alone');
 assert.match(accept, /case \.current/, 'only a plugin on the relay\'s own version counts');
@@ -51,7 +53,11 @@ func check(_ ok: Bool, _ what: String) { if !ok { failures += 1; print("FAIL: \(
 check(isLateConnectCandidate(status: "plugin_failed", step: "connect_timeout"), "a connect timeout is asked about again")
 check(!isLateConnectCandidate(status: "connected", step: nil), "a connected project is left alone")
 check(!isLateConnectCandidate(status: "plugin_failed", step: "wrong_document"), "a wrong document is not a late connect")
-check(!isLateConnectCandidate(status: "plugin_failed", step: "renderer_crashed"), "a crashed renderer is not a late connect")
+// 12-26 and 12-27: windows still loading while Figma started were reported crashed.
+check(isLateConnectCandidate(status: "plugin_failed", step: "renderer_crashed"), "a window reported crashed is looked at again")
+check(hasDocumentForRetry(step: "renderer_crashed", rendererUp: true), "its document appeared: the plugin is run")
+check(!hasDocumentForRetry(step: "renderer_crashed", rendererUp: false), "still no document: the crash verdict stands")
+check(hasDocumentForRetry(step: "connect_timeout", rendererUp: false), "a connect timeout is retried as before")
 check(!isLateConnectCandidate(status: "link_down", step: "busy"), "a held link-down tab is not touched")
 
 check(lateConnectGrace(elapsed: 28) == 20, "normal run: full grace")
