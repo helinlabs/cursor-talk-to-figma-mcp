@@ -1026,13 +1026,27 @@ func deadRendererDecision(
 //
 // The broker kills the action at 900s and a killed run leaves no report, which
 // is worse than an honest failure, so both steps stop well short of that.
+//
+// renderer_crashed is the same kind of verdict: a window that is still loading
+// shows neither its document nor a Reload button, and past --timeout that is
+// reported in the same words as a crash. macmini_m1, 2026-12-26 and 12-27, both
+// runs beginning as Figma itself was starting: the first two or three projects
+// were reported crashed, the rest connected, and the next run attached the
+// missing ones. So those are looked at again too, but the plugin is only run
+// where the document is there by then.
 // ---------------------------------------------------------------------------
 // >>> late-connect-policy (pure; scripts/launcher-late-connect-policy.test.mjs compiles this block)
 let lateConnectGraceSeconds: TimeInterval = 20
 let lateConnectDeadline: TimeInterval = 750   // seconds into the run
 
 func isLateConnectCandidate(status: String, step: String?) -> Bool {
-    status == "plugin_failed" && step == "connect_timeout"
+    status == "plugin_failed" && (step == "connect_timeout" || step == "renderer_crashed")
+}
+
+// Nothing to run a plugin in while the document is still missing, and the
+// first pass already pressed Reload if there was one.
+func hasDocumentForRetry(step: String?, rendererUp: Bool) -> Bool {
+    step != "renderer_crashed" || rendererUp
 }
 
 func lateConnectGrace(elapsed: TimeInterval) -> TimeInterval {
@@ -2382,7 +2396,8 @@ do {
                 acceptLateConnections()
                 let project = config.projects[index]
                 guard isLateConnectCandidate(status: results[index].status, step: results[index].step),
-                      let window = projectWindow(root, project: project) else { continue }
+                      let window = projectWindow(root, project: project),
+                      hasDocumentForRetry(step: results[index].step, rendererUp: rendererIsUp(window)) else { continue }
                 record(activatePlugin(
                     app, appElement: root, window: window, project: project,
                     pluginTitle: config.pluginMenuTitle, relayURL: options.relayURL,
