@@ -279,10 +279,91 @@ let figmaLaunchEnvironment = [
     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
 ]
 
-func launchFigmaIfNeeded(timeout: TimeInterval) throws -> NSRunningApplication {
+// >>> restore-trim-policy (pure; scripts/launcher-restore-trim-policy.test.mjs compiles this block)
+//
+// Figma reopens every window listed in its settings.json when it starts. A
+// configured file opened again while the launcher could not see its window
+// leaves a second window behind, and a killed Figma keeps them all on that
+// list, so each restart begins with the pile the last one ended with.
+// macmini_m1 (16 GB), 2026-12-29: 25 windows for 12 files, up to 94 renderers
+// and about 20 GB of swap. The app stopped answering accessibility after each
+// of two restarts and no plugin connected; with one window per file the same
+// run connected all 12 in about 4 minutes.
+//
+// Returns the indexes of the windows to keep. A window goes only when it holds
+// nothing but configured files that a kept window already shows. Anything
+// else stays: another file, tab groups, a home-only window, a shape not
+// recognised here.
+struct RestoredWindow {
+    let fileKeys: [String]?   // nil: not recognised
+    let grouped: Bool
+}
+
+func restoredWindowsToKeep(_ windows: [RestoredWindow], configured: Set<String>) -> [Int] {
+    func isPlain(_ window: RestoredWindow) -> Bool {
+        guard let keys = window.fileKeys, !keys.isEmpty, !window.grouped else { return false }
+        return keys.allSatisfy(configured.contains)
+    }
+    var keep = Set<Int>()
+    var shown = Set<String>()
+    for (index, window) in windows.enumerated() where !isPlain(window) { keep.insert(index) }
+    // A file alone in its window is the layout a run is after, so those come first.
+    for (index, window) in windows.enumerated() where isPlain(window) && window.fileKeys!.count == 1 {
+        if shown.insert(window.fileKeys![0]).inserted { keep.insert(index) }
+    }
+    for (index, window) in windows.enumerated() where isPlain(window) && window.fileKeys!.count > 1 {
+        if !Set(window.fileKeys!).isSubset(of: shown) {
+            shown.formUnion(window.fileKeys!)
+            keep.insert(index)
+        }
+    }
+    return keep.sorted()
+}
+
+func restoredWindow(_ raw: [String: Any]) -> RestoredWindow {
+    let grouped = ["splitTabGroups", "tabGroups"].contains { !((raw[$0] as? [Any])?.isEmpty ?? (raw[$0] == nil)) }
+    guard let tabs = raw["tabs"] as? [[String: Any]] else { return RestoredWindow(fileKeys: nil, grouped: grouped) }
+    let keys = tabs.compactMap { tab -> String? in
+        guard let parts = (tab["path"] as? String)?.split(separator: "/"), parts.count == 2,
+              parts[0] == "file" || parts[0] == "design" else { return nil }
+        return String(parts[1])
+    }
+    return RestoredWindow(fileKeys: keys.count == tabs.count ? keys : nil, grouped: grouped)
+}
+
+func configuredFileKey(_ url: String) -> String? {
+    guard let parts = URL(string: url)?.pathComponents, parts.count >= 3,
+          parts[1] == "design" || parts[1] == "file" else { return nil }
+    return parts[2]
+}
+
+// Only while Figma is not running: it owns this file and rewrites it. Any
+// surprise leaves the file as it is, because a Figma that restores too much is
+// still better than one whose settings were damaged.
+func trimRestoredWindows(settings: URL, configuredURLs: [String]) -> String? {
+    guard let data = try? Data(contentsOf: settings),
+          var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let windows = root["windows"] as? [[String: Any]] else { return nil }
+    let keep = restoredWindowsToKeep(windows.map(restoredWindow), configured: Set(configuredURLs.compactMap(configuredFileKey)))
+    guard keep.count < windows.count else { return nil }
+    root["windows"] = keep.map { windows[$0] }
+    let backup = settings.deletingLastPathComponent().appendingPathComponent("settings.json.before-launcher-trim")
+    guard let trimmed = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes]),
+          (try? data.write(to: backup, options: .atomic)) != nil,
+          (try? trimmed.write(to: settings, options: .atomic)) != nil else { return nil }
+    return "restored windows trimmed from \(windows.count) to \(keep.count) (duplicates of configured files); previous list in \(backup.path)"
+}
+// <<< restore-trim-policy
+
+func launchFigmaIfNeeded(timeout: TimeInterval, configuredURLs: [String]) throws -> NSRunningApplication {
     if let app = runningFigma() { return app }
     guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.figma.Desktop") else {
         throw LauncherError.figma("Figma.app was not found")
+    }
+    let settings = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Figma/settings.json")
+    if let note = trimRestoredWindows(settings: settings, configuredURLs: configuredURLs) {
+        FileHandle.standardError.write(Data((note + "\n").utf8))
     }
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.activates = true
@@ -1897,7 +1978,7 @@ do {
     guard AXIsProcessTrustedWithOptions([promptKey: options.promptAccessibility] as CFDictionary) else {
         throw LauncherError.accessibility
     }
-    let app = try launchFigmaIfNeeded(timeout: options.timeout)
+    let app = try launchFigmaIfNeeded(timeout: options.timeout, configuredURLs: config.windowOwners.map(\.url))
     let root = appAX(app)
 
     // --doctor reports and stops. It must run BEFORE enableRendererAccessibility
