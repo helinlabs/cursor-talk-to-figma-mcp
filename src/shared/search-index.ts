@@ -84,6 +84,11 @@ export function saveProjectIndex(index: ProjectIndex): void {
 
 type ProjectIndexSummary = Omit<ProjectIndex, "pages"> & { file: string };
 
+// What the index job needs to know about a page already on disk in order to
+// decide whether to read it again — without the node entries.
+export type PageIndexMeta = Pick<PageIndex, "pageId" | "pageName" | "builtAt" | "nodeCount">;
+type ProjectIndexSidecar = ProjectIndexSummary & { pages?: PageIndexMeta[] };
+
 // Each project index has a small sidecar holding just its summary fields.
 // Reading those fields used to mean JSON.parse of the whole index — 433k nodes
 // for GW_Product — and /index/status did that for every project on every call.
@@ -94,8 +99,16 @@ function summaryPath(indexFile: string): string {
   return `${indexFile}.summary`;
 }
 
-function summaryOf(raw: any, file: string): ProjectIndexSummary {
+function summaryOf(raw: any, file: string): ProjectIndexSidecar {
   return {
+    // Per-page build times ride along so planning an index job does not have
+    // to parse the index itself (GW_Product: 134 MB) just to read 39 dates.
+    pages: (Array.isArray(raw.pages) ? raw.pages : []).map((p: any) => ({
+      pageId: p.pageId,
+      pageName: p.pageName,
+      builtAt: p.builtAt,
+      nodeCount: p.nodeCount ?? (Array.isArray(p.entries) ? p.entries.length : 0),
+    })),
     projectKey: raw.projectKey,
     projectName: raw.projectName,
     builtAt: raw.builtAt ?? null,
@@ -106,7 +119,7 @@ function summaryOf(raw: any, file: string): ProjectIndexSummary {
   };
 }
 
-function writeSummary(indexFile: string, summary: ProjectIndexSummary): void {
+function writeSummary(indexFile: string, summary: ProjectIndexSidecar): void {
   try {
     const target = summaryPath(indexFile);
     const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
@@ -133,14 +146,14 @@ export function listProjectIndexSummaries(): ProjectIndexSummary[] {
           try {
             if (fs.statSync(summaryPath(file)).mtimeMs >= indexMtime) {
               const summary = JSON.parse(fs.readFileSync(summaryPath(file), "utf8"));
-              if (summary && typeof summary.projectKey === "string") return { ...summary, file: f };
+              if (summary && typeof summary.projectKey === "string") return withoutPages({ ...summary, file: f });
             }
           } catch {
             // no usable sidecar — fall through to the one-time full parse
           }
           const summary = summaryOf(JSON.parse(fs.readFileSync(file, "utf8")), f);
           writeSummary(file, summary);
-          return summary;
+          return withoutPages(summary);
         } catch {
           return null;
         }
@@ -148,6 +161,41 @@ export function listProjectIndexSummaries(): ProjectIndexSummary[] {
       .filter((s): s is ProjectIndexSummary => !!s && typeof s.projectKey === "string");
   } catch {
     return [];
+  }
+}
+
+function withoutPages(sidecar: ProjectIndexSidecar): ProjectIndexSummary {
+  const { pages: _pages, ...summary } = sidecar;
+  return summary;
+}
+
+// Per-page build times of one project's disk index, from the sidecar. A
+// sidecar written before it carried pages (or one older than its index) costs
+// one full parse, which rewrites it. null: there is no index for the project.
+export function loadProjectPageMeta(projectKey: string): PageIndexMeta[] | null {
+  const file = projectIndexPath(projectKey);
+  let indexMtime: number;
+  try {
+    indexMtime = fs.statSync(file).mtimeMs;
+  } catch {
+    return null;
+  }
+  try {
+    if (fs.statSync(summaryPath(file)).mtimeMs >= indexMtime) {
+      const sidecar = JSON.parse(fs.readFileSync(summaryPath(file), "utf8"));
+      if (sidecar && sidecar.projectKey === projectKey && Array.isArray(sidecar.pages)) return sidecar.pages;
+    }
+  } catch {
+    // no usable sidecar — fall through to the one-time full parse
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!raw || raw.projectKey !== projectKey || !Array.isArray(raw.pages)) return null;
+    const sidecar = summaryOf(raw, path.basename(file));
+    writeSummary(file, sidecar);
+    return sidecar.pages ?? [];
+  } catch {
+    return null;
   }
 }
 
