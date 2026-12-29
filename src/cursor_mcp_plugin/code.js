@@ -851,6 +851,7 @@ async function getDocumentInfo(params) {
     }
   }
   await page.loadAsync();
+  watchPageForIndexInvalidation(page); // loaded now, so its changes can be seen
   // Reading .children can throw ("Unknown node type ... getPublicNodeType") if
   // the page contains a node type this plugin API version can't classify;
   // degrade gracefully instead of failing the whole call.
@@ -1108,6 +1109,14 @@ function recallPageIndex(pageId) {
   return index;
 }
 const pageSearchIndexWatched = new Set(); // pageIds with an active nodechange handler
+// pageId -> { since, changedAt }: when the handler went on, and the last change
+// it saw. The relay reads this (get_search_cache_status) to tell a page whose
+// index slice is provably current — watched without a gap since the slice was
+// built, nothing changed — from one it has to read again. That distinction is
+// what lets its index jobs stop loading every page of every file: a loaded
+// page stays in this window's memory until the window closes, and reading all
+// of them daily cost macmini-1 about 17 GB (2026-12-29).
+const pageWatchState = new Map();
 
 // Dirty-page notifications: whenever a watched (i.e. previously indexed) page
 // changes, tell the relay so its incremental reindexer can refresh just that
@@ -1127,7 +1136,12 @@ function notifyPageDirty(pageName, pageId) {
   } catch (e) {}
 }
 
-function watchPageForIndexInvalidation(page) {
+// coveredFrom: the caller walked the page at that moment and has not yielded
+// since (no await between the walk and this call), so no change can have
+// slipped in between — the watch may count from the walk. Without it the
+// watch would always start a few ms after the index it protects, and the
+// relay would read that as a gap.
+function watchPageForIndexInvalidation(page, coveredFrom) {
   if (pageSearchIndexWatched.has(page.id)) return true;
   try {
     const pageId = page.id;
@@ -1136,10 +1150,16 @@ function watchPageForIndexInvalidation(page) {
     // indexed — which is exactly what dynamic-page mode exists to avoid, and
     // it pins those pages in the renderer for as long as the plugin runs.
     const pageName = (function () { try { return page.name || ""; } catch (e) { return ""; } })();
+    const state = { since: 0, changedAt: null };
     page.on("nodechange", () => {
+      state.changedAt = Date.now();
       pageSearchIndexCache.delete(pageId);
       notifyPageDirty(pageName, pageId);
     });
+    // Stamped after the handler is on, so "since" never claims a moment the
+    // handler was not yet listening.
+    state.since = typeof coveredFrom === "number" ? Math.min(coveredFrom, Date.now()) : Date.now();
+    pageWatchState.set(pageId, state);
     pageSearchIndexWatched.add(pageId);
     return true;
   } catch (e) {
@@ -1282,7 +1302,7 @@ async function getOrBuildPageSearchIndex(page) {
   } finally {
     figma.skipInvisibleInstanceChildren = prevSkip;
   }
-  if (watchPageForIndexInvalidation(page)) {
+  if (watchPageForIndexInvalidation(page, index.builtAt)) {
     rememberPageIndex(page.id, index);
   }
   return { index: index, fromCache: false };
@@ -1455,11 +1475,19 @@ async function dumpPageIndex(params) {
 // Report the in-plugin page index cache: which pages are cached, how many
 // nodes each holds, and when each was built. Cheap (no page loads).
 async function getSearchCacheStatus() {
+  // The page on screen is always loaded, so watching it costs nothing and
+  // makes edits to it visible even if no command has touched it yet.
+  watchPageForIndexInvalidation(figma.currentPage);
   return {
     currentPageId: figma.currentPage.id,
+    // Tells the relay that a page WITHOUT a `watch` entry below really is
+    // unwatched, as opposed to this being a build that never reported it.
+    watchSupported: true,
     pages: figma.root.children.map((p) => {
       const index = pageSearchIndexCache.get(p.id);
+      const watch = pageWatchState.get(p.id);
       return {
+        watch: watch ? { since: watch.since, changedAt: watch.changedAt } : null,
         pageId: p.id,
         name: p.name,
         cached: !!index,
@@ -3452,6 +3480,7 @@ async function getLocalComponents(params) {
   for (var i = 0; i < totalPages; i++) {
     var page = pages[i];
     await page.loadAsync();
+    watchPageForIndexInvalidation(page); // loaded now, so its changes can be seen
 
     var pageComponents = page.findAllWithCriteria({
       types: ["COMPONENT", "COMPONENT_SET"],

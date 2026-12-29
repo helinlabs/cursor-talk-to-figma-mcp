@@ -105,6 +105,7 @@ Runs inside Figma. `code.js` is the plugin main thread handling 30+ commands via
 - **Colors**: Figma uses RGBA 0-1 range. The MCP tools accept 0-1 floats and the filter converts to hex for display.
 - **Logging**: All logs go to stderr. Stdout is reserved for MCP protocol messages.
 - **Timeouts**: 30s default per command. Progress updates from the plugin reset the inactivity timer.
+- **Search index jobs read pages selectively**: reading a page loads it into the Figma window and Figma never unloads it (one all-pages run cost macmini-1 ~17 GB). The relay's startup and daily 04:00 KST jobs therefore read only pages that are new, known to have changed, or — daily only, within `RELAY_INDEX_STALE_NODE_BUDGET` — unwatched and older than `RELAY_INDEX_STALE_MAX_AGE_DAYS`. Only `POST /index/rebuild` without `?mode=` reads everything. The rules and their measurements are in `src/shared/index-refresh-policy.mjs`; `GET /index/status` → `plan` shows what the last job read and skipped. Do not add a `loadAllPagesAsync()` to anything a timer runs.
 - **Chunking**: Large operations (scanning 100+ nodes) are chunked with progress updates to prevent Figma UI freezing.
 - **Reconnection**: WebSocket auto-reconnects after 2 seconds on disconnect.
 - **Zod validation**: All tool parameters are validated with Zod schemas.

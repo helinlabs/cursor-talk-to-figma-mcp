@@ -27,12 +27,19 @@ import {
   loadProjectIndex,
   saveProjectIndex,
   listProjectIndexSummaries,
+  loadProjectPageMeta,
   buildNeedles,
   findNormalizedMatch,
   matchRank,
   MATCH_RANKS,
   type ProjectIndex,
 } from "./shared/search-index";
+import {
+  INDEX_REFRESH_DEFAULTS,
+  parseRefreshSetting,
+  planIndexRefresh,
+  pruneIndexPages,
+} from "./shared/index-refresh-policy.mjs";
 import {
   recordRelayError,
   loadRelayErrors,
@@ -654,28 +661,46 @@ function channelQueueDepth(channelName: string): number {
 // ---------------------------------------------------------------------------
 // Incremental background indexer.
 //
-// Scans every live project page-by-page (one `dump_page_index` plugin command
-// = one step) and persists the result to ~/.talk-to-figma/index/ so the MCP
-// server's search_nodes can answer from disk. Never scans in one shot: scope
-// is fixed at job start (live projects × list_pages), each step checkpoints a
-// partial index + cursor to disk (progress.json), and a restart resumes from
-// the cursor. Between steps the indexer sleeps briefly and defers any project
-// whose channel has real traffic (queueDepth > 0), so live commands always
-// interleave.
+// Reads live projects page-by-page (one `dump_page_index` plugin command = one
+// step) and persists the result to ~/.talk-to-figma/index/ so the MCP server's
+// search_nodes can answer from disk. Never scans in one shot: scope is fixed
+// at job start, each step checkpoints a partial index + cursor to disk
+// (progress.json), and a restart resumes from the cursor. Between steps the
+// indexer sleeps briefly and defers any project whose channel has real traffic
+// (queueDepth > 0), so live commands always interleave.
 //
-// Triggers: ① 60s after plugin announces settle (auto, once per relay run)
-// ② daily at 04:00 KST ③ POST /index/rebuild (optionally ?project=).
+// Which pages a job reads is decided by shared/index-refresh-policy.mjs, and
+// only a manual rebuild reads all of them. Reading a page loads it into the
+// Figma window for good (there is no unload), so the two automatic jobs read a
+// page only when it is new, known to have changed, or — daily only, within a
+// budget — old and unwatched. See that file for the measurements.
+//
+// Triggers: ① 60s after plugin announces settle (auto, once per relay run;
+// mode "startup") ② daily at 04:00 KST (mode "daily") ③ POST /index/rebuild
+// (optionally ?project=, ?mode=startup|daily; default reads every page).
 // ---------------------------------------------------------------------------
 
 const PROGRESS_FILE = path.join(INDEX_DIR, "progress.json");
 const INDEX_STEP_IDLE_MS = 300; // idle gap between steps for live traffic
 const INDEX_BUSY_RETRY_MS = 500; // wait when every channel is busy
 const INDEX_STEP_TIMEOUT_MS = 30_000; // cold page load measured at <=11s
+const INDEX_STALE_MAX_AGE_MS =
+  parseRefreshSetting(process.env.RELAY_INDEX_STALE_MAX_AGE_DAYS, INDEX_REFRESH_DEFAULTS.maxAgeMs / 86_400_000) * 86_400_000;
+// 0 turns the daily rotation of old, unwatched pages off entirely.
+const INDEX_STALE_NODE_BUDGET =
+  parseRefreshSetting(process.env.RELAY_INDEX_STALE_NODE_BUDGET, INDEX_REFRESH_DEFAULTS.staleNodeBudget, { allowZero: true });
+
+type IndexJobMode = "full" | "startup" | "daily";
 
 interface IndexProjectProgress {
   projectKey: string;
   name: string;
-  pages: Array<{ id: string; name: string }>;
+  // The pages THIS JOB reads — every page of the file only when everyPage.
+  pages: Array<{ id: string; name: string; reason?: string }>;
+  // Every page of the file at job start (absent in checkpoints written before
+  // jobs could read a subset; `pages` was the whole file then).
+  livePageIds?: string[];
+  everyPage?: boolean;
   nextIndex: number;
   // Page could not be dumped at all (load/command failure) — it is NOT in the index.
   failures: Array<{ pageId: string; pageName: string; error: string }>;
@@ -687,6 +712,9 @@ interface IndexProjectProgress {
 const indexer = {
   state: "idle" as "idle" | "running",
   trigger: null as string | null,
+  mode: null as IndexJobMode | null,
+  // What the last job decided to read and to skip, by reason.
+  plan: null as null | { mode: string; at: number; readPages: number; staleNodes: number; counts: Record<string, number> },
   startedAt: 0,
   scannedPages: 0,
   totalPages: 0,
@@ -699,15 +727,16 @@ const indexer = {
   autoTimer: null as ReturnType<typeof setTimeout> | null,
 };
 
-function loadIndexProgress(): { lastCompletedAt: number | null; projects: IndexProjectProgress[] } {
+function loadIndexProgress(): { lastCompletedAt: number | null; projects: IndexProjectProgress[]; plan: typeof indexer.plan } {
   try {
     const raw = JSON.parse(readFileSync(PROGRESS_FILE, "utf8"));
     return {
       lastCompletedAt: typeof raw.lastCompletedAt === "number" ? raw.lastCompletedAt : null,
       projects: Array.isArray(raw.projects) ? raw.projects : [],
+      plan: raw.plan && typeof raw.plan === "object" ? raw.plan : null,
     };
   } catch {
-    return { lastCompletedAt: null, projects: [] };
+    return { lastCompletedAt: null, projects: [], plan: null };
   }
 }
 
@@ -719,10 +748,15 @@ function saveIndexProgress(): void {
       running: indexer.state === "running",
       startedAt: indexer.startedAt || null,
       lastCompletedAt: indexer.lastCompletedAt,
+      trigger: indexer.trigger,
+      mode: indexer.mode,
+      plan: indexer.plan,
       projects: indexer.projects.map((p) => ({
         projectKey: p.projectKey,
         name: p.name,
         pages: p.pages,
+        livePageIds: p.livePageIds,
+        everyPage: p.everyPage,
         nextIndex: p.nextIndex,
         failures: p.failures,
         partial: p.partial,
@@ -734,7 +768,11 @@ function saveIndexProgress(): void {
   }
 }
 
-indexer.lastCompletedAt = loadIndexProgress().lastCompletedAt;
+{
+  const saved = loadIndexProgress();
+  indexer.lastCompletedAt = saved.lastCompletedAt;
+  indexer.plan = saved.plan;
+}
 
 function resolveProjectChannel(projectKey: string): string | null {
   const project = snapshotProjects().find((p) => p.projectKey === projectKey);
@@ -810,6 +848,9 @@ function indexStatus(): any {
   return {
     state: indexer.state,
     trigger: indexer.trigger,
+    mode: indexer.mode,
+    plan: indexer.plan,
+    refreshPolicy: { staleMaxAgeDays: INDEX_STALE_MAX_AGE_MS / 86_400_000, staleNodeBudget: INDEX_STALE_NODE_BUDGET },
     startedAt: indexer.startedAt || null,
     elapsedMs: indexer.state === "running" ? Date.now() - indexer.startedAt : null,
     scannedPages: indexer.scannedPages,
@@ -838,7 +879,25 @@ async function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function startIndexJob(opts: { trigger: string; projectFilter?: string; resume?: boolean }): { started: boolean; reason?: string } {
+// What the plugin on a channel is watching for changes, per page. null when it
+// cannot say (a plugin build from before it reported this) — the planner then
+// treats every page as unwatched rather than guessing that it is covered.
+async function fetchPageWatch(channel: string): Promise<Record<string, { since: number; changedAt: number | null }> | null> {
+  try {
+    const status = await sendInternalCommand(channel, "get_search_cache_status", {}, 15_000);
+    if (!status?.watchSupported || !Array.isArray(status.pages)) return null;
+    const watch: Record<string, { since: number; changedAt: number | null }> = {};
+    for (const page of status.pages) {
+      if (page?.watch && typeof page.watch.since === "number") watch[page.pageId] = page.watch;
+    }
+    return watch;
+  } catch {
+    return null;
+  }
+}
+
+function startIndexJob(opts: { trigger: string; mode?: IndexJobMode; projectFilter?: string; resume?: boolean }): { started: boolean; reason?: string } {
+  const mode: IndexJobMode = opts.mode ?? "full";
   if (indexer.state === "running") return { started: false, reason: "an index job is already running" };
   const live = snapshotProjects().filter((p) => p.connectionCount > 0 && p.recommendedChannel);
   let scope = live;
@@ -850,6 +909,7 @@ function startIndexJob(opts: { trigger: string; projectFilter?: string; resume?:
 
   indexer.state = "running";
   indexer.trigger = opts.trigger;
+  indexer.mode = mode;
   indexer.startedAt = Date.now();
   indexer.scannedPages = 0;
   indexer.totalPages = 0;
@@ -862,8 +922,10 @@ function startIndexJob(opts: { trigger: string; projectFilter?: string; resume?:
 
   void (async () => {
     try {
-      // Fix the scope: enumerate pages per live project (resume uses the
-      // checkpointed page list + cursor instead of a fresh listing).
+      // Fix the scope: list each live project's pages (no page is loaded for
+      // that), then let the refresh policy pick the ones worth reading. Resume
+      // uses the checkpointed read list + cursor instead of a fresh plan.
+      const planInputs: Array<{ projectKey: string; listed: Array<{ id: string; name: string }>; disk: any[]; dirty: string[]; watch: any }> = [];
       for (const project of scope) {
         const saved = resumable.find((p) => p.projectKey === project.projectKey);
         if (saved) {
@@ -872,10 +934,19 @@ function startIndexJob(opts: { trigger: string; projectFilter?: string; resume?:
         }
         try {
           const listing = await sendInternalCommand(project.recommendedChannel, "list_pages", { withChildCounts: false }, INDEX_STEP_TIMEOUT_MS);
+          const listed = (listing?.pages || []).map((p: any) => ({ id: p.id, name: p.name }));
+          planInputs.push({
+            projectKey: project.projectKey,
+            listed,
+            disk: mode === "full" ? [] : loadProjectPageMeta(project.projectKey) ?? [],
+            dirty: [...(dirtyPages.get(project.projectKey)?.keys() ?? [])],
+            watch: mode === "full" ? null : await fetchPageWatch(project.recommendedChannel),
+          });
           indexer.projects.push({
             projectKey: project.projectKey,
             name: project.name || project.projectKey,
-            pages: (listing?.pages || []).map((p: any) => ({ id: p.id, name: p.name })),
+            pages: [],
+            livePageIds: listed.map((p: { id: string }) => p.id),
             nextIndex: 0,
             failures: [],
             partial: [],
@@ -893,9 +964,47 @@ function startIndexJob(opts: { trigger: string; projectFilter?: string; resume?:
           recordRelayError({ source: "indexer", project: project.name || project.projectKey, command: "list_pages", message });
         }
       }
+      const plan = planIndexRefresh({
+        mode,
+        now: Date.now(),
+        projects: planInputs,
+        maxAgeMs: INDEX_STALE_MAX_AGE_MS,
+        staleNodeBudget: INDEX_STALE_NODE_BUDGET,
+      });
+      for (const planned of plan.projects) {
+        const target = indexer.projects.find((p) => p.projectKey === planned.projectKey);
+        if (!target) continue;
+        target.pages = planned.read;
+        target.everyPage = planned.everyPage;
+      }
+      indexer.plan = { mode, at: indexer.startedAt, readPages: plan.readPages, staleNodes: plan.staleNodes, counts: plan.counts };
       indexer.totalPages = indexer.projects.reduce((sum, p) => sum + p.pages.length, 0);
       saveIndexProgress();
-      pushEvent({ kind: "index_job", status: "started", trigger: opts.trigger, totalPages: indexer.totalPages, projects: indexer.projects.map((p) => p.name) });
+      // One line in relay.log per job: what it read, and why it skipped the rest.
+      console.log(
+        `\n📚 index job ${opts.trigger} (mode ${mode}): reading ${indexer.totalPages} page(s)` +
+          ` across ${indexer.projects.filter((p) => p.pages.length).length}/${indexer.projects.length} project(s) — ${JSON.stringify(plan.counts)}` +
+          (plan.staleNodes ? `, stale nodes ${plan.staleNodes}/${INDEX_STALE_NODE_BUDGET}` : "")
+      );
+      pushEvent({ kind: "index_job", status: "started", trigger: opts.trigger, mode, totalPages: indexer.totalPages, plan: indexer.plan, projects: indexer.projects.map((p) => p.name) });
+
+      // A project this job reads nothing from never reaches the per-project
+      // finish below, so slices of pages that were deleted (or held twice)
+      // are dropped here. The index is parsed only when there is one to drop.
+      for (const input of planInputs) {
+        const target = indexer.projects.find((p) => p.projectKey === input.projectKey);
+        if (!target || target.pages.length || !target.livePageIds) continue;
+        if (pruneIndexPages(input.disk, target.livePageIds) === input.disk) continue;
+        const idx = loadProjectIndex(input.projectKey);
+        if (!idx) continue;
+        const kept = pruneIndexPages(idx.pages, target.livePageIds);
+        if (kept === idx.pages) continue;
+        const dropped = idx.pages.length - kept.length;
+        idx.pages = kept;
+        saveProjectIndex(idx);
+        scheduleHeapRelease();
+        pushEvent({ kind: "index_pruned", projectKey: input.projectKey, dropped });
+      }
 
       // In-memory working copies of the project index files.
       const working = new Map<string, ProjectIndex>();
@@ -957,6 +1066,7 @@ function startIndexJob(opts: { trigger: string; projectFilter?: string; resume?:
           if (existing !== -1) idx.pages[existing] = pageIndex;
           else idx.pages.push(pageIndex);
           saveProjectIndex(idx); // checkpoint: partial index survives restarts
+          clearDirtyPage(pick.p.projectKey, page.id, t0); // this read supersedes marks made before it
           if (dump.skippedNodes > 0 || dump.skippedUnknown) {
             // PARTIAL page: it IS in the index, minus unknown-typed/unreadable
             // nodes — not a failure (the old whole-page-failure path is now
@@ -987,25 +1097,34 @@ function startIndexJob(opts: { trigger: string; projectFilter?: string; resume?:
         pick.p.nextIndex++;
         indexer.scannedPages++;
         if (pick.p.nextIndex >= pick.p.pages.length) {
-          // Project finished: stamp builtAt and drop pages that no longer exist.
+          // Project finished: drop slices of pages that no longer exist (and
+          // older duplicates of a page). builtAt is "last time every page was
+          // read", so only a job that read every page stamps it.
           const idx = getWorking(pick.p);
-          const liveIds = new Set(pick.p.pages.map((pg) => pg.id));
-          idx.pages = idx.pages.filter((pg) => liveIds.has(pg.pageId));
-          idx.builtAt = Date.now();
+          // Checkpoints from before jobs could read a subset carry no
+          // livePageIds; their `pages` was the whole file.
+          const everyPage = pick.p.livePageIds ? pick.p.everyPage === true : true;
+          idx.pages = pruneIndexPages(idx.pages, pick.p.livePageIds ?? pick.p.pages.map((pg) => pg.id));
+          if (everyPage) idx.builtAt = Date.now();
           saveProjectIndex(idx);
           // A finished project is never picked again; holding its parsed index
           // until the whole job ends kept every project in memory at once —
           // macmini-1's startup build (2026-10-16) peaked at ~910 MB footprint,
           // 476 MB of it live heap that no collection could free.
           working.delete(pick.p.projectKey);
-          pushEvent({ kind: "index_project_done", projectKey: pick.p.projectKey, name: pick.p.name, pages: idx.pages.length, nodes: idx.nodeCount, failures: pick.p.failures.length, partial: pick.p.partial.length });
-          // A completed full build supersedes dirty marks made before it began.
-          clearDirtyPages(pick.p.projectKey, indexer.startedAt);
+          pushEvent({ kind: "index_project_done", projectKey: pick.p.projectKey, name: pick.p.name, readPages: pick.p.pages.length, everyPage, pages: idx.pages.length, nodes: idx.nodeCount, failures: pick.p.failures.length, partial: pick.p.partial.length });
+          // A build that read every page supersedes dirty marks made before it began.
+          if (everyPage) clearDirtyPages(pick.p.projectKey, indexer.startedAt);
           // Re-harvest keyword annotations from the document (the SoR: node
           // sharedPluginData) and rebuild this project's cache slice — entries
-          // that exist only in the cache but not on any node are dropped. All
-          // pages were just loaded for the scan, so the harvest walk is cheap.
-          try {
+          // that exist only in the cache but not on any node are dropped.
+          //
+          // The harvest calls loadAllPagesAsync, i.e. it loads every page of
+          // the file. That is free right after a job that read every page and
+          // is exactly the cost a partial job exists to avoid, so a partial
+          // job leaves the cache slice as it is: set_node_keywords writes the
+          // cache directly, and the next every-page build reconciles it.
+          if (everyPage) try {
             const harvest = await sendInternalCommand(pick.channel, "harvest_keyword_annotations", {}, INDEX_STEP_TIMEOUT_MS);
             const { total } = replaceProjectAnnotations(pick.p.projectKey, harvest?.nodes || []);
             pushEvent({ kind: "annotations_harvest", projectKey: pick.p.projectKey, nodes: harvest?.nodeCount ?? 0, keywords: total });
@@ -1048,18 +1167,25 @@ function startIndexJob(opts: { trigger: string; projectFilter?: string; resume?:
 // Trigger ①: auto-start 60s after the last plugin announce (i.e. once the set
 // of connected files has settled), once per relay run. Also resumes any job
 // that was interrupted by a relay restart (checkpointed cursor).
+//
+// Mode "startup": pages with no slice on disk, and pages known to have
+// changed. It never reads a page merely because its slice is old — a relay
+// restart is not a reason to load every file into memory again, and the relay
+// is restarted far more often than once a day.
 const AUTO_INDEX_SETTLE_MS = 60_000;
 function armAutoIndex(): void {
   if (indexer.autoTriggered) return;
   if (indexer.autoTimer) clearTimeout(indexer.autoTimer);
   indexer.autoTimer = setTimeout(() => {
     if (indexer.autoTriggered || indexer.state === "running") return;
-    const result = startIndexJob({ trigger: "startup", resume: true });
+    const result = startIndexJob({ trigger: "startup", mode: "startup", resume: true });
     if (result.started) indexer.autoTriggered = true;
   }, AUTO_INDEX_SETTLE_MS);
 }
 
 // Trigger ②: daily at 04:00 KST (Asia/Seoul is fixed UTC+9, no DST).
+// Mode "daily": what startup reads, plus the oldest unwatched slices past
+// RELAY_INDEX_STALE_MAX_AGE_DAYS, up to RELAY_INDEX_STALE_NODE_BUDGET nodes.
 function scheduleDailyIndex(): void {
   const now = new Date();
   const kstNow = new Date(now.getTime() + 9 * 3600_000);
@@ -1068,7 +1194,7 @@ function scheduleDailyIndex(): void {
   if (next.getTime() <= kstNow.getTime()) next.setUTCDate(next.getUTCDate() + 1);
   const delay = next.getTime() - kstNow.getTime();
   setTimeout(() => {
-    startIndexJob({ trigger: "daily-0400kst", resume: true });
+    startIndexJob({ trigger: "daily-0400kst", mode: "daily", resume: true });
     scheduleDailyIndex();
   }, delay);
 }
@@ -1082,8 +1208,8 @@ scheduleDailyIndex();
 // side). Dirty pages are collected here and every 5 minutes — skipped while a
 // full rebuild is running — only those pages are re-dumped and merged into
 // the project's disk index, shrinking the staleness window between full
-// rebuilds. Marks survive only in memory (worst case after a relay restart:
-// the page stays stale until the next full rebuild, as before).
+// rebuilds. Marks are mirrored to dirty-pages.json so a relay restart does not
+// lose them (see saveDirtyPages).
 // ---------------------------------------------------------------------------
 
 const INCREMENTAL_INTERVAL_MS = 5 * 60_000;
@@ -1097,6 +1223,47 @@ const incremental = {
   lastUpdatedPages: 0,
 };
 
+// The marks are also kept on disk. They used to live only in memory, which was
+// harmless while every relay start re-read every page; now that a start reads
+// only what it has a reason to read, a mark lost in a restart would be a
+// change nobody comes back for until the page ages out.
+const DIRTY_FILE = path.join(INDEX_DIR, "dirty-pages.json");
+
+function saveDirtyPages(): void {
+  try {
+    mkdirSync(INDEX_DIR, { recursive: true });
+    const tmp = `${DIRTY_FILE}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({
+      projects: [...dirtyPages.entries()].map(([projectKey, pages]) => ({ projectKey, pages: [...pages.values()] })),
+    }));
+    renameSync(tmp, DIRTY_FILE);
+  } catch (err) {
+    console.error("Could not persist dirty page marks:", err);
+  }
+}
+
+function loadDirtyPages(): void {
+  try {
+    const raw = JSON.parse(readFileSync(DIRTY_FILE, "utf8"));
+    for (const project of Array.isArray(raw?.projects) ? raw.projects : []) {
+      if (typeof project?.projectKey !== "string" || !Array.isArray(project.pages)) continue;
+      for (const mark of project.pages) {
+        if (typeof mark?.pageId !== "string" || !mark.pageId) continue;
+        let pages = dirtyPages.get(project.projectKey);
+        if (!pages) dirtyPages.set(project.projectKey, (pages = new Map()));
+        pages.set(mark.pageId, {
+          pageId: mark.pageId,
+          pageName: typeof mark.pageName === "string" ? mark.pageName : "",
+          markedAt: typeof mark.markedAt === "number" ? mark.markedAt : Date.now(),
+        });
+      }
+    }
+  } catch {
+    // No file, or an unreadable one: start with no marks, as before.
+  }
+}
+loadDirtyPages();
+
 function markPageDirty(projectKey: string, pageId: string, pageName: string): void {
   let pages = dirtyPages.get(projectKey);
   if (!pages) {
@@ -1104,6 +1271,18 @@ function markPageDirty(projectKey: string, pageId: string, pageName: string): vo
     dirtyPages.set(projectKey, pages);
   }
   pages.set(pageId, { pageId, pageName, markedAt: Date.now() });
+  saveDirtyPages();
+}
+
+// Drop one page's mark if it was made BEFORE the given timestamp (a read that
+// started at that time has already picked the change up).
+function clearDirtyPage(projectKey: string, pageId: string, olderThan: number): void {
+  const pages = dirtyPages.get(projectKey);
+  const mark = pages?.get(pageId);
+  if (!pages || !mark || mark.markedAt >= olderThan) return;
+  pages.delete(pageId);
+  if (!pages.size) dirtyPages.delete(projectKey);
+  saveDirtyPages();
 }
 
 // Drop dirty marks made BEFORE the given timestamp (a completed full build
@@ -1115,6 +1294,7 @@ function clearDirtyPages(projectKey: string, olderThan: number): void {
     if (mark.markedAt < olderThan) pages.delete(pageId);
   }
   if (!pages.size) dirtyPages.delete(projectKey);
+  saveDirtyPages();
 }
 
 function dirtyStatus(): any {
@@ -1199,6 +1379,7 @@ async function runIncrementalReindex(): Promise<void> {
     }
   } finally {
     incremental.running = false;
+    saveDirtyPages(); // marks were consumed (or dropped) above
     if (updated > 0) scheduleHeapRelease();
     incremental.lastRunAt = Date.now();
     incremental.lastUpdatedPages = updated;
@@ -1513,7 +1694,11 @@ const server = Bun.serve({
 
     if (url.pathname === "/index/rebuild" && req.method === "POST") {
       const project = url.searchParams.get("project") || undefined;
-      const result = startIndexJob({ trigger: "manual", projectFilter: project });
+      // Default reads every page (that is what "rebuild" has always meant).
+      // ?mode=startup|daily runs the same selective job the timers run.
+      const requested = url.searchParams.get("mode");
+      const mode: IndexJobMode = requested === "startup" || requested === "daily" ? requested : "full";
+      const result = startIndexJob({ trigger: mode === "full" ? "manual" : `manual-${mode}`, mode, projectFilter: project });
       return new Response(JSON.stringify(result, null, 2), {
         status: result.started ? 202 : 409,
         headers: JSON_HEADERS,
