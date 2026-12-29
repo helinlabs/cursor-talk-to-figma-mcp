@@ -13,6 +13,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
@@ -47,8 +48,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let port = 0;
 let relay = null;
 let output = "";
-function startRelay() {
-  port = 39000 + Math.floor(Math.random() * 2000);
+// Ask the OS for a port nobody holds. A random number in a fixed range lands
+// on a busy port often enough to fail CI (it did, on the first run).
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port: free } = probe.address();
+      probe.close(() => resolve(free));
+    });
+  });
+}
+async function startRelay() {
+  port = await freePort();
   relay = spawn(bun, ["run", join(process.cwd(), "src/socket.ts")], {
     cwd: home,
     stdio: ["ignore", "pipe", "pipe"],
@@ -121,7 +134,7 @@ const diskPages = () => JSON.parse(readFileSync(indexFile, "utf8")).pages;
 const markerOf = (pageId) => diskPages().filter((p) => p.pageId === pageId).map((p) => p.entries[0].name);
 
 try {
-  startRelay();
+  await startRelay();
   await waitUntil(async () => (await fetch(`${base()}/health`)).ok, "relay to start");
   await connectPlugin();
 
@@ -160,7 +173,7 @@ try {
   plugin.close();
   relay.kill("SIGTERM");
   await new Promise((resolve) => relay.once("exit", resolve));
-  startRelay();
+  await startRelay();
   await waitUntil(async () => (await fetch(`${base()}/health`)).ok, "relay to restart");
   assert.equal((await status()).dirty.pendingPages, 1, "the mark must be reloaded from disk");
   await connectPlugin();
