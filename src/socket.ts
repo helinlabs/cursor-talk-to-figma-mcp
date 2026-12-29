@@ -993,7 +993,9 @@ function startIndexJob(opts: { trigger: string; mode?: IndexJobMode; projectFilt
       // are dropped here. The index is parsed only when there is one to drop.
       for (const input of planInputs) {
         const target = indexer.projects.find((p) => p.projectKey === input.projectKey);
-        if (!target || target.pages.length || !target.livePageIds) continue;
+        // An empty listing is far more likely a plugin that answered badly
+        // than a file whose every page was deleted; never prune on it.
+        if (!target || target.pages.length || !target.livePageIds?.length) continue;
         if (pruneIndexPages(input.disk, target.livePageIds) === input.disk) continue;
         const idx = loadProjectIndex(input.projectKey);
         if (!idx) continue;
